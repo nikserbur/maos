@@ -25,4 +25,27 @@ inline std::string scope_error(const std::string& scope, Op op, const std::strin
   return "";
 }
 
+/**
+ * Право роли, требуемое запросом /api/* (после проверки входа). Пустая строка — достаточно входа.
+ * Чтение открыто всем ролям, кроме учётных записей, ролей и журнала действий (MANAGE_USERS).
+ * Прогноз цен и пути генератора внешних условий — просмотр (READ): данные не меняются.
+ * Расчёты, включая оценку инвестиционных проектов, — RUN_OPTIMIZE; данные плана и настройки
+ * планирования (явный перечень ключей) — WRITE_PLAN; прочие настройки, полномочия агента,
+ * справочники и остальные изменения — EDIT_NSI. HEAD проверяется как GET.
+ */
+inline std::string required_permission(const std::string& method, const std::string& path) {
+  auto starts = [&](const char* p) { return path.rfind(p, 0) == 0; };
+  const bool accounts = starts("/api/users") || starts("/api/roles");
+  if (method == "GET" || method == "HEAD") return (accounts || starts("/api/actions")) ? "MANAGE_USERS" : "";
+  if (accounts) return "MANAGE_USERS";
+  if (path == "/api/forecast" || path == "/api/macro/sample" || path == "/api/mentat/ask") return "READ";
+  if (starts("/api/optimize") || starts("/api/schedule") || starts("/api/forecast") || starts("/api/mrp") ||
+      starts("/api/macro") || path == "/api/analytics/investment")
+    return "RUN_OPTIMIZE";
+  if (starts("/api/demand_orders") || starts("/api/production_plans") || starts("/api/scenarios") ||
+      starts("/api/calendar") || path == "/api/prefs/heuristic_presets" || path == "/api/prefs/analytics.dashboard")
+    return "WRITE_PLAN";
+  return "EDIT_NSI";
+}
+
 }  // namespace maos::access

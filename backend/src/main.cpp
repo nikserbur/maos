@@ -125,6 +125,14 @@ static std::string jstr(const json& j, const std::string& key) {
   return j[key].dump();  // arrays / numbers → their JSON string
 }
 
+// Отказ по области права найма: в журнал (как отказ по праву в RBAC-фильтре) и 403.
+static void reject_scope(Database& db, const httplib::Request& req, httplib::Response& res,
+                         const std::string& why) {
+  const std::string need = "HIRE_WORKERS";        // право с областью «свой цех»
+  audit(db, "auth", g_actor, "REJECTED", { {"path", req.path}, {"need", need}, {"reason", why} });
+  err(res, 403, why);
+}
+
 // Проверка области для мутации записи; пустая строка — можно. Только при t_scoped.
 static std::string crud_scope_error(Database& db, const CrudConfig& cfg, maos::access::Op op,
                                     const std::string& id, const json* body) {
@@ -256,7 +264,7 @@ static void register_crud(httplib::Server& svr, Database& db, const CrudConfig& 
     try {
       auto body = json::parse(req.body);
       if (auto e = crud_scope_error(db, cfg, maos::access::Op::Create, "", &body); !e.empty()) {
-        err(res, 403, e); return;
+        reject_scope(db, req, res, e); return;
       }
       if (t_scoped && !cfg.scopeColumn.empty() && jstr(body, cfg.scopeColumn).empty())
         body[cfg.scopeColumn] = t_scope;              // найм — в цех начальника
@@ -287,7 +295,7 @@ static void register_crud(httplib::Server& svr, Database& db, const CrudConfig& 
       const std::string id = req.matches[1];
       auto body = json::parse(req.body);
       if (auto e = crud_scope_error(db, cfg, maos::access::Op::Update, id, &body); !e.empty()) {
-        err(res, 403, e); return;
+        reject_scope(db, req, res, e); return;
       }
 
       std::string set_clause;
@@ -314,7 +322,7 @@ static void register_crud(httplib::Server& svr, Database& db, const CrudConfig& 
     try {
       const std::string id = req.matches[1];
       if (auto e = crud_scope_error(db, cfg, maos::access::Op::Delete, id, nullptr); !e.empty()) {
-        err(res, 403, e); return;
+        reject_scope(db, req, res, e); return;
       }
       db.exec("DELETE FROM " + cfg.table + " WHERE id=?", { id });
       audit(db, cfg.entity, id, "DELETE");
@@ -322,6 +330,8 @@ static void register_crud(httplib::Server& svr, Database& db, const CrudConfig& 
     } catch (std::exception& e) { err(res, 400, e.what()); }
   });
 }
+
+static void sync_macro_series(Database& db);   // ниже: ряды генератора и дата обучения в паспорте
 
 /* ── Auth ────────────────────────────────────────────────────────────────── */
 // Аутентификация против реестра пользователей (RBAC), не против константы.
@@ -348,6 +358,7 @@ static void register_auth(httplib::Server& svr, Database& db) {
             err(res, 500, std::string("Не удалось открыть проект: ") + e.what()); return;
           }
           if (!setup_database(db)) { err(res, 500, "Инициализация проекта не удалась"); return; }
+          sync_macro_series(db);                    // ряды и дата обучения генератора — в открытый проект
         }
       }
 
@@ -2262,6 +2273,12 @@ static void sync_macro_series(Database& db) {
                   { k, h["month"][i].get<std::string>(), std::to_string(h[k][i].get<double>()), url, fetched, sha });
       db.exec("COMMIT");
     } catch (...) { try { db.exec("ROLLBACK"); } catch (...) {} throw; }
+    // Дата обновления в паспорте для параметров, полученных обучением генератора, — дата обучения
+    // (trained_at файла параметров), а не дата первой записи строки паспорта.
+    const std::string trainedAt = p.value("trained_at", std::string());
+    if (!trainedAt.empty())
+      db.exec("UPDATE param_passport SET updated_at=COALESCE(datetime(?), updated_at) "
+              "WHERE code IN ('macro.generator','macro.selection_crps','macro.holdout_coverage80')", { trainedAt });
   } catch (std::exception& e) { std::cerr << "macro_series sync failed: " << e.what() << "\n"; }
 }
 
@@ -4467,18 +4484,9 @@ int main(int argc, char* argv[]) {
     if (!valid) { err(res, 401, "Требуется вход (токен отсутствует или истёк)"); return HR::Handled; }
     g_actor = s.login;
 
-    // Карта прав: чтение доступно любому вошедшему (READ), мутации — по зонам.
-    std::string need;
-    if (req.method != "GET") {
-      auto starts = [&](const char* p) { return path.rfind(p, 0) == 0; };
-      if (starts("/api/users") || starts("/api/roles")) need = "MANAGE_USERS";
-      else if (starts("/api/optimize") || starts("/api/schedule") ||
-               starts("/api/forecast") || starts("/api/mrp") || starts("/api/macro")) need = "RUN_OPTIMIZE";
-      else if (path == "/api/mentat/ask") need = "READ";  // вопрос MENTAT — не мутация данных (аудит пишет сам)
-      else if (starts("/api/demand_orders") || starts("/api/production_plans") ||
-               starts("/api/scenarios") || starts("/api/calendar")) need = "WRITE_PLAN";
-      else need = "EDIT_NSI";                          // НСИ и прочие мутации
-    }
+    // Карта прав (AccessScope.h, юнит-тесты test_access.cpp): чтение — любому вошедшему, кроме
+    // учётных записей и журнала; прогноз и пути генератора — просмотр; мутации и расчёты — по зонам.
+    std::string need = maos::access::required_permission(req.method, path);
     // Начальник цеха: найм/перевод/увольнение без EDIT_NSI — только в своём цехе
     // (область проверяет register_crud по workers.org_unit_id).
     if (need == "EDIT_NSI" && !s.perms.count("EDIT_NSI") && s.perms.count("HIRE_WORKERS") &&
@@ -4496,7 +4504,7 @@ int main(int argc, char* argv[]) {
   // Health
   svr.Get("/api/health", [&db](const httplib::Request&, httplib::Response& res) {
     cors(res);
-    ok(res, { {"status", "ok"}, {"version", "0.76.5"}, {"project", db.path()} });
+    ok(res, { {"status", "ok"}, {"version", "0.76.6"}, {"project", db.path()} });
   });
 
   // Мультипроектность: список проектов (*.db в рабочей папке) + текущий.

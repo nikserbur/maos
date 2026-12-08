@@ -9,6 +9,7 @@ import { Canvas } from '@react-three/fiber'
 import { Loader } from '@react-three/drei'
 import { ErrorBoundary } from '../../shell/ErrorBoundary'
 import { useEscapeLayer } from '../../shell/overlays'
+import { can } from '../../shell/session'
 import { useAnimationPaused, usePrefersReducedMotion } from '../../ui/motion'
 import type { Crumb as KitCrumb } from '../../ui/kit'
 import { SceneEnvironment } from './SceneEnvironment'
@@ -42,6 +43,7 @@ import './scene.css'
 
 const WORLD_EDIT = 'Заводы создаются в Справочниках › Подразделения — правка схемы доступна на площадке и в цехе'
 const WORLD_SIM = 'Симуляция видна на площадке и в цехе — войдите в завод'
+const NO_EDIT_PERM = 'Правка схемы доступна роли с правом изменения справочников (EDIT_NSI)'
 
 export default function PlantScene() {
   const [state, dispatch] = useReducer(graphReducer, initialGraphState)
@@ -85,7 +87,7 @@ export default function PlantScene() {
   const singleFactory = factories.length === 1 ? factories[0] : null
   const simTarget = selected?.refType === 'factory' ? selected : singleFactory
   const availability: ModeAvailability = {
-    edit: level === 'world' ? WORLD_EDIT : null,
+    edit: !can('EDIT_NSI') ? NO_EDIT_PERM : level === 'world' ? WORLD_EDIT : null,
     sim: level === 'world' && !simTarget ? WORLD_SIM : null,
   }
   const uiMode: SceneUiMode = simOn ? 'sim' : state.mode

@@ -10,7 +10,8 @@ import { api, type User, type UserCreate } from '../../lib/api'
 import { ErrorBoundary } from '../../shell/ErrorBoundary'
 import { confirmLeave, useHashParams } from '../../shell/router'
 import { screenTitle } from '../../shell/screens'
-import { ScreenHeader } from '../../ui/kit'
+import { can } from '../../shell/session'
+import { EmptyState, ScreenHeader } from '../../ui/kit'
 import { AuditEntryPanel } from './AuditEntryPanel'
 import { AuditLog, buildLogRows, type LogRow } from './AuditLog'
 import { RolesMatrix } from './RolesMatrix'
@@ -20,7 +21,25 @@ import { UsersSection } from './UsersSection'
 import { useAdminData } from './useAdminData'
 import './admin.css'
 
+/** Журнал, пользователи и роли читает только роль с правом MANAGE_USERS (сервер отвечает остальным 403). */
 export function AdminScreen() {
+  if (!can('MANAGE_USERS')) return <AdminNoAccess />
+  return <AdminContent />
+}
+
+function AdminNoAccess() {
+  return (
+    <div className="adm-shell">
+      <div className="adm">
+        <ScreenHeader eyebrow="Система" title={screenTitle('admin')} subtitle="Кто, что и когда менял; пользователи и их права" />
+        <EmptyState kind="unavailable" variant="log" title="Раздел доступен администратору"
+                    text="Журнал действий, пользователи и роли открыты только роли с правом управления пользователями (MANAGE_USERS)." />
+      </div>
+    </div>
+  )
+}
+
+function AdminContent() {
   const data = useAdminData()
   const { log, users, roles, orgUnits, names } = data
   const [params, setParams] = useHashParams()
