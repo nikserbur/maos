@@ -81,6 +81,9 @@ struct AuthSession {
   std::chrono::steady_clock::time_point expires;
 };
 static std::mutex g_sess_mtx;
+// Вход выполняется по одному: проверка пароля, переключение проекта и выдача токена не перемежаются
+// с другим входом (иначе токен, выданный по старому проекту, мог бы действовать в новом).
+static std::mutex g_login_mtx;
 static std::unordered_map<std::string, AuthSession> g_sessions;
 // Область права найма на время запроса: pre-routing и обработчик httplib идут в одном потоке.
 // t_scoped=true — мутация разрешена ТОЛЬКО в пределах цеха t_scope (см. AccessScope.h).
@@ -337,67 +340,129 @@ static void sync_macro_series(Database& db);   // ниже: ряды генер�
 // Аутентификация против реестра пользователей (RBAC), не против константы.
 // Логин по умолчанию: admin / maos2025 (хеш засеян миграцией).
 
+// Проверка логина и пароля в базе проекта d со счётчиком неудачных попыток и временной блокировкой.
+// 0 — успех (user — строка пользователя), иначе HTTP-код отказа и сообщение msg.
+static int check_credentials(Database& d, const std::string& login, const std::string& password,
+                             json& user, std::string& msg) {
+  // Единое сообщение об ошибке: не раскрываем, существует ли пользователь.
+  try { user = d.query_one("SELECT * FROM users WHERE login=?", { login }); }
+  catch (...) { msg = "Неверный логин или пароль"; return 401; }
+  if (jstr(user, "status") != "active") { msg = "Учётная запись заблокирована"; return 403; }
+  // Временная блокировка перебора: после 5 неудачных попыток — отказ на 5 минут (locked_until).
+  const std::string lockedUntil = jstr(user, "locked_until");
+  if (!lockedUntil.empty()) {
+    try {
+      auto row = d.query_one("SELECT (datetime('now') < ?) AS locked", { lockedUntil });
+      if (jstr(row, "locked") == "1") {
+        audit(d, "auth", jstr(user, "id"), "LOGIN_LOCKED");
+        msg = "Учётная запись временно заблокирована (повторите через несколько минут)";
+        return 423;
+      }
+    } catch (...) {}
+  }
+  const std::string uid = jstr(user, "id");
+  if (!verify_password(password, jstr(user, "password_hash"))) {
+    int failed = 0;
+    try { failed = std::stoi(jstr(user, "failed_attempts")); } catch (...) {}
+    try {
+      if (failed + 1 >= 5)
+        d.exec("UPDATE users SET failed_attempts=0, locked_until=datetime('now','+5 minutes') WHERE id=?", { uid });
+      else
+        d.exec("UPDATE users SET failed_attempts=failed_attempts+1 WHERE id=?", { uid });
+    } catch (...) {}
+    audit(d, "auth", uid, "LOGIN_FAILED");
+    msg = "Неверный логин или пароль";
+    return 401;
+  }
+  try { d.exec("UPDATE users SET failed_attempts=0, locked_until=NULL WHERE id=?", { uid }); } catch (...) {}
+  return 0;
+}
+
+// Есть ли у роли пользователя право perm (permissions роли — JSON-массив строк).
+static bool user_has_perm(Database& d, const json& user, const std::string& perm) {
+  try {
+    auto role = d.query_one("SELECT permissions FROM roles WHERE id=?", { jstr(user, "role_id") });
+    for (auto& pm : json::parse(jstr(role, "permissions")))
+      if (pm.is_string() && pm.get<std::string>() == perm) return true;
+  } catch (...) {}
+  return false;
+}
+
+// Завершить активные сессии пользователя: блокировка, смена пароля, роли или цеха действуют сразу.
+static void end_sessions_of(const std::string& login) {
+  std::lock_guard<std::mutex> lk(g_sess_mtx);
+  for (auto it = g_sessions.begin(); it != g_sessions.end();)
+    it = it->second.login == login ? g_sessions.erase(it) : std::next(it);
+}
+
 static void register_auth(httplib::Server& svr, Database& db) {
   svr.Post("/api/auth/login", [&db](const httplib::Request& req, httplib::Response& res) {
+    std::lock_guard<std::mutex> loginLock(g_login_mtx);
     try {
       auto body = json::parse(req.body);
       std::string login    = jstr(body, "login");
       std::string password = jstr(body, "password");
 
-      // Мультипроектность: выбранный проект (файл БД) открывается ДО аутентификации —
-      // пользователи живут в БД проекта. Несуществующее имя = НОВЫЙ проект
-      // (авто-посев демо + миграции). Все сессии прежнего проекта сбрасываются.
+      // Мультипроектность: пользователи живут в БД проекта. Переключение на другой проект
+      // (сброс сессий прежнего) — только после проверки пароля: в существующем проекте пароль
+      // проверяется в его базе до переключения; новый проект (несуществующее имя: авто-посев демо
+      // и миграции) создаёт только пользователь с правом MANAGE_USERS текущего проекта и входит
+      // в новый проект как его администратор (пароль по умолчанию нужно сразу сменить).
       std::string reqDb = jstr(body, "db");
+      bool newProject = false, switched = false;
       if (!reqDb.empty()) {
         if (reqDb.find('/') != std::string::npos || reqDb.find('\\') != std::string::npos ||
             reqDb.find("..") != std::string::npos) { err(res, 400, "Недопустимое имя проекта"); return; }
         if (reqDb.size() < 3 || reqDb.substr(reqDb.size() - 3) != ".db") reqDb += ".db";
         if (reqDb != db.path()) {
-          { std::lock_guard<std::mutex> lk(g_sess_mtx); g_sessions.clear(); }
-          try { db.reopen(reqDb); } catch (std::exception& e) {
-            err(res, 500, std::string("Не удалось открыть проект: ") + e.what()); return;
+          json probeUser; std::string msg; int code = 0;
+          if (std::filesystem::exists(reqDb)) {
+            try { Database probe(reqDb); code = check_credentials(probe, login, password, probeUser, msg); }
+            catch (...) { code = 401; msg = "Неверный логин или пароль"; }   // файл — не проект PESCADITO
+          } else {
+            code = check_credentials(db, login, password, probeUser, msg);
+            const std::string need = "MANAGE_USERS";
+            if (code == 0 && !user_has_perm(db, probeUser, need)) {
+              audit(db, "auth", login, "REJECTED", { {"path", "/api/auth/login"}, {"need", need},
+                                                     {"reason", "создание проекта " + reqDb} });
+              code = 403; msg = "Создать проект может только администратор текущего проекта";
+            }
+            newProject = code == 0;
           }
-          if (!setup_database(db)) { err(res, 500, "Инициализация проекта не удалась"); return; }
+          if (code != 0) { err(res, code, msg); return; }
+          if (newProject) audit(db, "auth", login, "CREATE", { {"project", reqDb} });
+          const std::string prevDb = db.path();
+          { std::lock_guard<std::mutex> lk(g_sess_mtx); g_sessions.clear(); }
+          std::string failure;
+          try { db.reopen(reqDb); if (!setup_database(db)) failure = "Инициализация проекта не удалась"; }
+          catch (std::exception& e) { failure = std::string("Не удалось открыть проект: ") + e.what(); }
+          if (!failure.empty()) {
+            // Не оставляем недосозданный проект и возвращаемся в прежний.
+            if (newProject) {
+              std::error_code ec;
+              for (const char* sfx : { "", "-wal", "-shm" }) std::filesystem::remove(reqDb + sfx, ec);
+            }
+            try { db.reopen(prevDb); } catch (...) {}
+            err(res, 500, failure); return;
+          }
           sync_macro_series(db);                    // ряды и дата обучения генератора — в открытый проект
+          switched = true;
         }
       }
 
-      // Единое сообщение об ошибке: не раскрываем, существует ли пользователь
-      // (защита от user enumeration — требование «Пользователи и роли» §4).
       json user;
-      try {
-        user = db.query_one("SELECT * FROM users WHERE login=?", { login });
-      } catch (...) { err(res, 401, "Неверный логин или пароль"); return; }
-
-      if (jstr(user, "status") != "active") { err(res, 403, "Учётная запись заблокирована"); return; }
-      // ВРЕМЕННАЯ блокировка перебора («Пользователи и роли»): после 5 неудачных
-      // попыток — отказ на 5 минут (locked_until), затем вход снова доступен.
-      const std::string lockedUntil = jstr(user, "locked_until");
-      if (!lockedUntil.empty()) {
-        try {
-          auto row = db.query_one("SELECT (datetime('now') < ?) AS locked", { lockedUntil });
-          if (jstr(row, "locked") == "1") {
-            audit(db, "auth", jstr(user, "id"), "LOGIN_LOCKED");
-            err(res, 423, "Учётная запись временно заблокирована (повторите через несколько минут)");
-            return;
-          }
-        } catch (...) {}
+      if (newProject) {
+        login = "admin";                            // засеян при создании проекта
+        try { user = db.query_one("SELECT * FROM users WHERE login=?", { login }); }
+        catch (...) { err(res, 500, "В новом проекте нет администратора"); return; }
+      } else if (switched) {
+        // Пароль уже проверен в базе этого проекта до переключения.
+        try { user = db.query_one("SELECT * FROM users WHERE login=?", { login }); }
+        catch (...) { err(res, 401, "Неверный логин или пароль"); return; }
+      } else {
+        std::string msg;
+        if (int code = check_credentials(db, login, password, user, msg); code != 0) { err(res, code, msg); return; }
       }
-      if (!verify_password(password, jstr(user, "password_hash"))) {
-        int failed = 0;
-        try { failed = std::stoi(jstr(user, "failed_attempts")); } catch (...) {}
-        if (failed + 1 >= 5)
-          db.exec("UPDATE users SET failed_attempts=0, "
-                  "locked_until=datetime('now','+5 minutes') WHERE id=?", { jstr(user, "id") });
-        else
-          db.exec("UPDATE users SET failed_attempts=failed_attempts+1 WHERE id=?",
-                  { jstr(user, "id") });
-        audit(db, "auth", jstr(user, "id"), "LOGIN_FAILED");
-        err(res, 401, "Неверный логин или пароль");
-        return;
-      }
-      db.exec("UPDATE users SET failed_attempts=0, locked_until=NULL WHERE id=?",
-              { jstr(user, "id") });
 
       std::string roleName = "viewer", perms = "[]";
       std::string roleId = jstr(user, "role_id");
@@ -3672,10 +3737,17 @@ static void register_admin(httplib::Server& svr, Database& db) {
         add("password_hash", "?", hash_password(jstr(b, "password")));
       }
       if (set.empty()) { err(res, 400, "Нет полей для изменения"); return; }
+      std::string targetLogin;
+      try { targetLogin = jstr(db.query_one("SELECT login FROM users WHERE id=?", { id }), "login"); }
+      catch (...) { err(res, 404, "Пользователь не найден"); return; }
+      // Разблокировка и смена пароля администратором снимают и временную блокировку перебора.
+      if (b.contains("password") || jstr(b, "status") == "active") set += ", failed_attempts=0, locked_until=NULL";
       vals.push_back(id);
       db.exec("UPDATE users SET " + set + " WHERE id=?", vals);
       json a = b; a.erase("password");
       audit(db, "user", id, "UPDATE", a);
+      // Блокировка, смена пароля, роли или цеха действуют сразу: активные сессии пользователя завершаются.
+      end_sessions_of(targetLogin);
       ok(res, json::object());
     } catch (std::exception& e) { err(res, 400, e.what()); }
   });
@@ -4504,7 +4576,7 @@ int main(int argc, char* argv[]) {
   // Health
   svr.Get("/api/health", [&db](const httplib::Request&, httplib::Response& res) {
     cors(res);
-    ok(res, { {"status", "ok"}, {"version", "0.76.6"}, {"project", db.path()} });
+    ok(res, { {"status", "ok"}, {"version", "0.76.7"}, {"project", db.path()} });
   });
 
   // Мультипроектность: список проектов (*.db в рабочей папке) + текущий.

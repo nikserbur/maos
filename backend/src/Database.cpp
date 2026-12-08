@@ -9,13 +9,19 @@ static void check(int rc, const char* op) {
 }
 
 Database::Database(const std::string& path) : path_(path) {
-  check(sqlite3_open(path.c_str(), &db_), "sqlite3_open");
-  sqlite3_busy_timeout(db_, 5000);        // ждать снятия блокировки, а не падать SQLITE_BUSY
-  exec("PRAGMA journal_mode = WAL");
-  // В WAL synchronous=NORMAL сохраняет целостность БД (durability — до чекпойнта),
-  // но убирает fsync на каждый автокоммит — мутационные хендлеры не ждут диск.
-  exec("PRAGMA synchronous = NORMAL");
-  exec("PRAGMA foreign_keys = ON");
+  try {
+    check(sqlite3_open(path.c_str(), &db_), "sqlite3_open");
+    sqlite3_busy_timeout(db_, 5000);        // ждать снятия блокировки, а не падать SQLITE_BUSY
+    exec("PRAGMA journal_mode = WAL");
+    // В WAL synchronous=NORMAL сохраняет целостность БД (durability — до чекпойнта),
+    // но убирает fsync на каждый автокоммит — мутационные хендлеры не ждут диск.
+    exec("PRAGMA synchronous = NORMAL");
+    exec("PRAGMA foreign_keys = ON");
+  } catch (...) {
+    // Деструктор не вызовется: закрываем соединение сами (например, файл — не база SQLite).
+    if (db_) { sqlite3_close(db_); db_ = nullptr; }
+    throw;
+  }
 }
 
 void Database::reopen(const std::string& path) {
