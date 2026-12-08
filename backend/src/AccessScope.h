@@ -20,7 +20,10 @@ inline std::string scope_error(const std::string& scope, Op op, const std::strin
                                bool bodyHasUnit, const std::string& bodyUnit) {
   if (scope.empty()) return "Пользователь не привязан к цеху — найм недоступен";
   if (op != Op::Create && rowUnit != scope) return "Сотрудник числится в другом цехе";
-  if (op != Op::Delete && bodyHasUnit && !bodyUnit.empty() && bodyUnit != scope)
+  // Пустой цех при найме сервер заменяет цехом начальника; при правке пустой цех означал бы
+  // вывод рабочего из своего цеха — это тоже перевод, он запрещён.
+  const bool emptyHire = op == Op::Create && bodyUnit.empty();
+  if (op != Op::Delete && bodyHasUnit && bodyUnit != scope && !emptyHire)
     return "Нанимать и переводить можно только в свой цех";
   return "";
 }

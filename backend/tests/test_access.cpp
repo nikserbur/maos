@@ -22,6 +22,11 @@ TEST(AccessScope, UpdateOnlyOwnWorkersAndNoTransferOut) {
   EXPECT_TRUE(scope_error("shop-1", Op::Update, "shop-1", false, "").empty());
   EXPECT_FALSE(scope_error("shop-1", Op::Update, "shop-2", false, "").empty());
   EXPECT_FALSE(scope_error("shop-1", Op::Update, "shop-1", true, "shop-2").empty());
+  EXPECT_TRUE(scope_error("shop-1", Op::Update, "shop-1", true, "shop-1").empty());
+}
+
+TEST(AccessScope, UpdateCannotDetachWorkerFromOwnShop) {
+  EXPECT_FALSE(scope_error("shop-1", Op::Update, "shop-1", true, "").empty());
 }
 
 TEST(AccessScope, DismissOnlyOwnWorkers) {
